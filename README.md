@@ -1,4 +1,4 @@
-# QA Vault
+# Vault
 
 A local-first Chrome extension for organizing bookmarks into folders, with optional encrypted credentials per link — synced through your own cloud drive (OneDrive, Google Drive, etc.), no external server involved.
 
@@ -24,12 +24,12 @@ Clicking the icon opens a dedicated window (not the limited Chrome popup) so the
 
 ## Usage
 
-- **Profiles** — one vault file holds several profiles (e.g. Perso, QA), each with its own folders and links. Pick one in the list at the top of the sidebar; **+** adds, **✎** renames, **×** deletes a profile
+- **Profiles** — one vault file holds several profiles (e.g. Perso, Work), each with its own folders and links. Pick one in the list at the top of the sidebar; **+** adds, **✎** renames, **×** deletes a profile
 - **Save** — the first time, asks where to save the `.json` file (e.g. in your OneDrive); after that every change is saved to it automatically, and the file is reopened on the next launch
 - **Import…** — pick a `.json` file; if no file is connected yet, that file becomes the vault's file (saved automatically). Then choose **Merge** (adds its profiles, folders and links; an older single-profile file goes into the current profile) or **Replace everything** (also overwrites the saved file). Credentials encrypted with another master password are re-encrypted with yours after you enter the other file's password
 - **Export** — download the whole vault as `Rep.json`
-- **+ Lien** — add a link, optionally with a username/password (creates a master password on first use)
-- **🔑 Identifiants** — decrypt and reveal a link's saved credentials on demand
+- **+ Link** — add a link, optionally with a username/password (creates a master password on first use)
+- **🔑 Credentials** — decrypt and reveal a link's saved credentials on demand
 - **Lock / Unlock** — lock clears the decryption key from memory; unlock requests the master password. Only the applicable button is shown. Before a master password is configured, neither button is shown.
 
 ## Data format
