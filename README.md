@@ -9,7 +9,9 @@ A local-first Chrome extension for organizing bookmarks into folders, with optio
 - **Encrypted credentials (optional)** — attach a username/password to any link, protected with AES-256-GCM, key derived from a master password via PBKDF2 (250,000 iterations). The master password is never stored; only a verifier is kept to check it on unlock
 - **Import / Export** — load or download the data file as portable JSON at any time
 - **Persistent file link** — the saved file handle is remembered (IndexedDB) across sessions; after a browser restart the first click in the window reopens it (choose "Allow on every visit" in Chrome's prompt to skip that)
+- **Missing file** — if a profile's file was deleted, renamed or moved, Vault says so instead of failing on every launch: **Locate file…** picks it again (links added meanwhile are kept), **Save** creates a new file, or **Import…** loads a backup
 - **Drag-and-drop folder ordering** — drag folders to reorder them, or use Alt+Up/Down on a focused folder; All links stays fixed.
+- **Save new sign-ins** — when you sign in on a site with a username that isn't in Vault yet, a small "Vault — save this sign-in?" box appears on the page. **Save** opens Vault with the link form filled in (URL, title, username, password); if the site already has a link without credentials, that link is opened to add them. If the same username is already saved for that site (`www.` ignored), nothing happens. Works with classic forms, JavaScript sign-ins, sign-in frames and two-step sign-ins. Captured passwords stay in memory only (`chrome.storage.session`) until encrypted with your master password. Open the page's console and look for `[Vault]` lines to see what was detected
 - **Favicon lookup, autosave, dark UI**
 
 ## Installation
