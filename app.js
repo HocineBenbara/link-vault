@@ -21,6 +21,8 @@
   let revealedCreds = {};        // { linkId: {user, pass} } decrypted temporarily
   let shownPasswords = {};       // { linkId: true } — whether the password is unmasked
   let shownNotes = {};           // { linkId: true } — whether the note is expanded
+  let searchScope = "links";     // "links": search the links of the selected folder · "folders": search folder names
+  try{ if(localStorage.getItem("searchScope") === "folders") searchScope = "folders"; }catch(e){}
 
   const $ = (id) => document.getElementById(id);
   const folderList = $("folderList");
@@ -313,6 +315,9 @@
     if(data._pending){
       fileNameEl.textContent = h.name + " — click anywhere to reconnect";
       setStatus("dirty");
+    }else if(data._missing){
+      fileNameEl.textContent = data._missing.name + " " + data._missing.reason + " — Locate file… or Save to a new file";
+      setStatus("error");
     }else if(!h){
       fileNameEl.textContent = (dirty.has(data.id) ? "Not saved yet — " : "No file — ") + "click Save to choose where to save " + data.name;
       setStatus(dirty.has(data.id) ? "dirty" : "");
@@ -334,6 +339,7 @@
       const other = await profileUsingFile(handle, data.id);
       if(other){ alert(handle.name + " is already the file of the profile \"" + other.name + "\".\nChoose another file name for \"" + data.name + "\"."); return; }
       handles[data.id] = handle;
+      delete data._missing;
       await idbSet("file:" + data.id, handle);
     }
     dirty.add(data.id);
@@ -375,6 +381,7 @@
       if(await handle.requestPermission({mode:"readwrite"}) !== "granted") return;
     }catch(e){ console.error(e); return; }
     handles[data.id] = handle;
+    delete data._missing;
     await idbSet("file:" + data.id, handle);
   }
 
@@ -585,7 +592,7 @@
       imp = normalizeVault(JSON.parse(await (await handle.getFile()).text()), p.name);
     }catch(e){
       console.error(e);
-      alert("Could not read " + handle.name + " (profile " + p.name + "):\n" + (e.message || e));
+      await forgetProfileFile(p, handle, e);
       return false;
     }
     const src = imp.profiles.find(x => x.id === p.id) || imp.profiles[0];
@@ -596,6 +603,7 @@
     if(p._migrate) p.name = src.name;
     delete p._pending; delete p._migrate;
     handles[p.id] = handle;
+    delete p._missing;
     if(src.links.filter(l => l.pendingCred).length !== pendingBefore) dirty.add(p.id); // re-encrypted with this vault's password
     for(const extra of imp.profiles){
       if(extra === src) continue;
@@ -614,6 +622,61 @@
     return true;
   }
 
+  // The profile's file was deleted, renamed, moved or can't be read: forget it, so the profile
+  // isn't stuck waiting for it. The user can locate it again or save to a new file.
+  async function forgetProfileFile(p, handle, err){
+    const notFound = err && (err.name === "NotFoundError" || err.name === "NotReadableError");
+    p._missing = { name: handle.name, reason: notFound ? "not found (deleted, renamed or moved)" : "could not be read (" + (err && err.message || err) + ")" };
+    delete p._pending; delete p._migrate;
+    delete handles[p.id];
+    dirty.delete(p.id);
+    if(!p.folders.length) p.folders.push({ id: uid(), name: "General" });
+    try{ await idbDelete("file:" + p.id); }catch(e){ console.error(e); }
+    await saveRegistry();
+  }
+
+  // Choose the profile's file again (renamed or moved). Links added meanwhile are kept.
+  async function locateProfileFile(p){
+    if(!hasFSAccess) return;
+    let handle;
+    try{
+      [handle] = await window.showOpenFilePicker({ types: JSON_TYPES });
+    }catch(e){ if(e.name !== "AbortError") console.error(e); return; }
+    const other = await profileUsingFile(handle, p.id);
+    if(other){ alert(handle.name + " is already the file of the profile \"" + other.name + "\"."); return; }
+    try{
+      if(await handle.requestPermission({mode:"readwrite"}) !== "granted") return;
+    }catch(e){ console.error(e); return; }
+    const addedLinks = p.links.slice(), addedFolders = p.folders.slice();
+    if(!(await loadProfileFile(p, handle))){ render(); alert("Could not read " + handle.name + ": " + (p._missing ? p._missing.reason : "unknown error") + "."); return; }
+    await idbSet("file:" + p.id, handle);
+    if(addedLinks.length){
+      const stats = { folders: 0, links: 0, skipped: 0 };
+      mergeProfileInto(p, { folders: addedFolders, links: addedLinks }, stats);
+      if(stats.links) dirty.add(p.id);
+    }
+    if(dirty.has(p.id)){ clearTimeout(saveTimer); saveTimer = setTimeout(persist, 600); }
+    render();
+  }
+  $("btnLocate").addEventListener("click", () => locateProfileFile(data));
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-missing]");
+    if(!b) return;
+    if(b.dataset.missing === "locate") locateProfileFile(data);
+    else if(b.dataset.missing === "new") saveFile();
+  });
+
+  // Chrome's access state for a profile's file; a file that no longer exists is forgotten
+  async function permissionOf(p){
+    const h = handles[p.id];
+    try{ return await h.queryPermission({mode:"readwrite"}); }
+    catch(e){
+      console.error(e);
+      if(e.name === "NotFoundError") await forgetProfileFile(p, h, e);
+      return "denied";
+    }
+  }
+
   // Asks Chrome for access to a profile's file (needs a click), then reads it.
   // Choosing "Allow on every visit" in Chrome's prompt makes later launches silent.
   async function reconnect(p){
@@ -621,11 +684,15 @@
     if(!h || !p._pending) return;
     try{
       if(await h.requestPermission({mode:"readwrite"}) !== "granted"){ render(); return; }
-    }catch(e){ console.error(e); render(); return; }
+    }catch(e){
+      console.error(e);
+      if(e.name === "NotFoundError") await forgetProfileFile(p, h, e); // the file is gone
+      render(); return;
+    }
     await loadProfileFile(p, h);
     // Access is often granted for all the files at once: read the other profiles too
     for(const q of vault.profiles){
-      if(q !== p && q._pending && await handles[q.id].queryPermission({mode:"readwrite"}) === "granted") await loadProfileFile(q, handles[q.id]);
+      if(q !== p && q._pending && await permissionOf(q) === "granted") await loadProfileFile(q, handles[q.id]);
     }
     render();
   }
@@ -662,14 +729,123 @@
       }
       render();
       for(const p of vault.profiles){
-        if(p._pending && await handles[p.id].queryPermission({mode:"readwrite"}) === "granted") await loadProfileFile(p, handles[p.id]);
+        if(p._pending && await permissionOf(p) === "granted") await loadProfileFile(p, handles[p.id]);
       }
       render();
     }catch(e){ console.error(e); }
   }
 
   // ===== Rendering =====
-  function render(){ updateLockButtons(); updateFileStatus(); renderProfiles(); renderFolders(); renderFolderSelect(); renderLinks(); updatePendingBanner(); }
+  function render(){ $("btnLocate").style.display = data._missing && hasFSAccess ? "inline-block" : "none"; renderScope(); updateLockButtons(); updateFileStatus(); renderProfiles(); renderFolders(); renderFolderSelect(); renderLinks(); updatePendingBanner(); scheduleHostSync(); openCapturedLogin(); }
+
+  // ===== Sites already in Vault, and sign-ins captured in web pages =====
+  // knownHosts tells the background which sites already have a link (no offer for them).
+  // pendingCapture is a sign-in the user chose to save from a web page's offer.
+  const hasExtStorage = !!(window.chrome && chrome.storage && chrome.storage.local);
+  let restored = false;        // profiles read from IndexedDB: knownHosts can be written
+  let hostSyncTimer = null;
+  let captured = null;         // { url, title, user, pass } waiting to open in "New link"
+
+  function hostOf(url){
+    try{ return new URL(url).hostname.toLowerCase().replace(/^www\./, ""); }catch(e){ return ""; }
+  }
+
+  function scheduleHostSync(){
+    if(!restored || !hasExtStorage) return;
+    clearTimeout(hostSyncTimer);
+    hostSyncTimer = setTimeout(syncKnownHosts, 300);
+  }
+
+  async function loginHash(host, user){
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(host + "\n" + String(user || "").trim().toLowerCase()));
+    return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // knownHosts: sites with a link. knownLogins: site + username of saved credentials, as hashes
+  // (built while the vault is unlocked; while locked, entries of unchanged links are kept).
+  async function syncKnownHosts(){
+    try{
+      const { knownHosts = {}, knownLogins = {} } = await chrome.storage.local.get(["knownHosts", "knownLogins"]);
+      const hosts = {}, logins = {};
+      for(const p of vault.profiles){
+        if(p._pending || (p._missing && !p.links.length)){ hosts[p.id] = knownHosts[p.id] || []; logins[p.id] = knownLogins[p.id] || {}; continue; }
+        hosts[p.id] = [...new Set(p.links.map(l => hostOf(l.url)).filter(Boolean))];
+        const prev = knownLogins[p.id] || {}, m = {};
+        for(const l of p.links){
+          if(!l.cred) continue;
+          const host = hostOf(l.url);
+          if(prev[l.id] && prev[l.id].iv === l.cred.iv && prev[l.id].host === host){ m[l.id] = prev[l.id]; continue; }
+          if(!masterKey) continue;
+          try{
+            const c = revealedCreds[l.id] || await decryptJSON(masterKey, l.cred);
+            if(c.user) m[l.id] = { h: await loginHash(host, c.user), iv: l.cred.iv, host };
+          }catch(e){}
+        }
+        logins[p.id] = m;
+      }
+      await chrome.storage.local.set({ knownHosts: hosts, knownLogins: logins });
+    }catch(e){ console.error(e); }
+  }
+
+  async function takeCapture(){
+    if(!restored || !hasExtStorage || !chrome.storage.session) return;
+    try{
+      const { pendingCapture } = await chrome.storage.session.get("pendingCapture");
+      if(!pendingCapture) return;
+      await chrome.storage.session.remove("pendingCapture");
+      captured = pendingCapture;
+      openCapturedLogin();
+    }catch(e){ console.error(e); }
+  }
+
+  // Opens the link form filled with the captured sign-in, once the active profile's file is read.
+  // Same site + same username already saved: nothing. Site saved without credentials: that link
+  // is opened to add them. Otherwise: a new link.
+  let capturing = false;
+  async function openCapturedLogin(){
+    if(!captured || capturing || data._pending || $("linkOverlay").classList.contains("show") || $("pwOverlay").classList.contains("show")) return;
+    const c = captured; captured = null; capturing = true;
+    try{
+      const host = hostOf(c.url);
+      const user = String(c.user || "").trim().toLowerCase();
+      if(!host) return;
+      const same = [];
+      for(const p of vault.profiles){ if(!p._pending) p.links.forEach(l => { if(hostOf(l.url) === host) same.push({ p, l }); }); }
+      if(same.length && !user) return;
+      const withCred = same.filter(x => x.l.cred);
+      if(withCred.length){
+        const key = await ensureMasterKey(); // needed to read the saved usernames
+        if(!key) return;
+        for(const { l } of withCred){
+          try{
+            const cr = revealedCreds[l.id] || await decryptJSON(key, l.cred);
+            if(String(cr.user || "").trim().toLowerCase() === user){ render(); return; } // already saved
+          }catch(e){}
+        }
+      }
+      const bare = same.find(x => !x.l.cred && !x.l.pendingCred);
+      if(bare){
+        if(bare.p !== data){ selectProfile(bare.p.id); saveRegistry(); }
+        render();
+        openLinkModal(bare.l.id);
+        $("linkModalTitle").textContent = "Add sign-in — " + host;
+      }else{
+        render();
+        openLinkModal(null);
+        $("linkModalTitle").textContent = "Save sign-in — " + host;
+        $("linkTitleInput").value = c.title || host;
+        $("linkUrlInput").value = c.url;
+      }
+      $("linkUserInput").value = c.user || "";
+      $("linkPassInput").value = c.pass || "";
+    }finally{ capturing = false; }
+  }
+
+  if(hasExtStorage && chrome.storage.onChanged){
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if(area === "session" && changes.pendingCapture && changes.pendingCapture.newValue) takeCapture();
+    });
+  }
 
   // ===== Profiles (Perso, …): each one has its own .json file =====
   function renderProfiles(){
@@ -725,7 +901,8 @@
 
   function renderFolders(){
     folderList.innerHTML = "";
-    const items = [{id: ALL_ID, name: "All links"}, ...data.folders];
+    const fq = searchScope === "folders" ? $("search").value.trim().toLowerCase() : "";
+    const items = [{id: ALL_ID, name: "All links"}, ...data.folders.filter(f => !fq || f.name.toLowerCase().includes(fq))];
     let draggedId = null;
     const clearDrop = ()=> folderList.querySelectorAll(".drop-before,.drop-after").forEach(el=>el.classList.remove("drop-before","drop-after"));
     items.forEach((f) => {
@@ -756,7 +933,7 @@
           e.preventDefault();
           const i = data.folders.findIndex(x=>x.id===f.id);
           const j = i + (e.key === "ArrowUp" ? -1 : 1);
-          if(j<0 || j>=data.folders.length) return;
+          if(j<0 || j>=data.folders.length || fq) return;
           [data.folders[i],data.folders[j]] = [data.folders[j],data.folders[i]];
           scheduleSave(); render();
           folderList.children[j+1]?.focus();
@@ -828,12 +1005,41 @@
     });
   }
 
-  function renderFolderSelect(){
-    $("linkFolderInput").innerHTML = data.folders.map(f=>`<option value="${f.id}">${escapeHtml(f.name)}</option>`).join("");
+  // Folder list of the link modal, for the profile chosen in it (the active profile by default)
+  function renderFolderSelect(profile){
+    const p = profile || data;
+    $("linkFolderInput").innerHTML = p.folders.length
+      ? p.folders.map(f=>`<option value="${f.id}">${escapeHtml(f.name)}</option>`).join("")
+      : `<option value="">General (new folder)</option>`;
   }
 
+  function renderProfileSelect(){
+    $("linkProfileInput").innerHTML = vault.profiles.map(p =>
+      `<option value="${p.id}"${p._pending && p !== data ? " disabled" : ""}>${escapeHtml(p.name)}${p._pending && p !== data ? " (file not reconnected)" : ""}</option>`
+    ).join("");
+    $("linkProfileInput").value = data.id;
+  }
+
+  function chosenProfile(){ return vault.profiles.find(p => p.id === $("linkProfileInput").value) || data; }
+
+  // Another profile chosen: its folders, starting on a folder with the same name as the current one
+  $("linkProfileInput").addEventListener("change", ()=>{
+    const p = chosenProfile();
+    const cur = data.folders.find(f => f.id === $("linkFolderInput").value);
+    renderFolderSelect(p);
+    const same = cur && p.folders.find(f => f.name.trim().toLowerCase() === cur.name.trim().toLowerCase());
+    if(same) $("linkFolderInput").value = same.id;
+    const hint = $("linkMoveHint");
+    if(p !== data){
+      hint.textContent = (editingLinkId ? "The link will move to the profile " : "The link will be added to the profile ") + p.name +
+        (handles[p.id] || !hasFSAccess ? "." : ". That profile has no file yet: open it and click Save to keep it.");
+      hint.style.display = "block";
+    }else hint.style.display = "none";
+  });
+
   function renderLinks(){
-    const q = $("search").value.trim().toLowerCase();
+    // In "Folders" mode the search filters the folder list, not the links
+    const q = searchScope === "links" ? $("search").value.trim().toLowerCase() : "";
     let items = data.links.filter(l => activeFolder === ALL_ID || l.folderId === activeFolder);
     if(q){
       items = items.filter(l =>
@@ -849,8 +1055,10 @@
     if(items.length === 0){
       linkList.innerHTML = `
         <div class="empty-state">
-          <div class="big">${data._pending ? "Reconnecting the file of " + escapeHtml(data.name) : "No links here"}</div>
-          <p>${data._pending ? "Click anywhere to reconnect <b>" + escapeHtml(handles[data.id].name) + "</b>.<br>In Chrome's prompt, choose <b>Allow on every visit</b> so it reconnects by itself next time." : data.links.length === 0 && !q ? "Start by importing a file into " + escapeHtml(data.name) + " or adding your first link, then click Save." : "No results for this search or folder."}</p>
+          <div class="big">${data._pending ? "Reconnecting the file of " + escapeHtml(data.name) : data._missing && !q ? "File " + escapeHtml(data._missing.name) + " " + escapeHtml(data._missing.reason) : "No links here"}</div>
+          ${data._missing && !q && !data._pending ? `<p>If you renamed or moved it, choose it again. Otherwise start a new file for ${escapeHtml(data.name)} (or import a backup with Import…).</p>
+          <div style="display:flex;gap:8px"><button class="btn primary" data-missing="locate">Locate file…</button><button class="btn" data-missing="new">Save to a new file</button></div>` : ""}
+          <p${data._missing && !q && !data._pending ? ' style="display:none"' : ""}>${data._pending ? "Click anywhere to reconnect <b>" + escapeHtml(handles[data.id].name) + "</b>.<br>In Chrome's prompt, choose <b>Allow on every visit</b> so it reconnects by itself next time." : data.links.length === 0 && !q ? "Start by importing a file into " + escapeHtml(data.name) + " or adding your first link, then click Save." : "No results for this search or folder."}</p>
         </div>`;
       return;
     }
@@ -881,7 +1089,6 @@
           ${(l.cred || l.pendingCred) ? `<button class="btn small" data-cred="${l.id}">🔑 ${revealed ? "Hide" : (l.pendingCred && !l.cred ? "Encrypt & view" : "Credentials")}</button>` : ""}
           ${l.cred ? `<button class="btn small" data-fill="${l.id}" title="Fill username/password on the active tab">⚡ Fill</button>` : ""}
           <button class="btn small" data-edit="${l.id}">Edit</button>
-          <button class="btn small" data-del="${l.id}">Delete</button>
         </div>
       `;
       linkList.appendChild(card);
@@ -893,15 +1100,6 @@
       });
     });
     linkList.querySelectorAll("[data-edit]").forEach(btn=> btn.addEventListener("click", ()=> openLinkModal(btn.dataset.edit)));
-    linkList.querySelectorAll("[data-del]").forEach(btn=>{
-      btn.addEventListener("click", ()=>{
-        if(confirm("Delete this link?")){
-          data.links = data.links.filter(l=>l.id!==btn.dataset.del);
-          delete revealedCreds[btn.dataset.del];
-          scheduleSave(); render();
-        }
-      });
-    });
     linkList.querySelectorAll("[data-cred]").forEach(btn=>{
       btn.addEventListener("click", async ()=>{
         const id = btn.dataset.cred;
@@ -946,6 +1144,24 @@
       });
     });
   }
+
+  // ===== Search scope: links of the selected folder, or folder names =====
+  function renderScope(){
+    document.querySelectorAll(".scope [data-scope]").forEach(b=>{
+      const on = b.dataset.scope === searchScope;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on);
+    });
+    $("search").placeholder = searchScope === "folders" ? "Search a folder…" : "Search a link, a tag…";
+  }
+  document.querySelectorAll(".scope [data-scope]").forEach(b=>{
+    b.addEventListener("click", ()=>{
+      searchScope = b.dataset.scope;
+      try{ localStorage.setItem("searchScope", searchScope); }catch(e){}
+      render();
+      $("search").focus();
+    });
+  });
 
   function escapeHtml(s){ return (s||"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
   function escapeAttr(s){ return escapeHtml(s); }
@@ -1084,7 +1300,10 @@
       $("linkPassInput").placeholder = "Mot de passe";
     }
 
+    renderProfileSelect();
     renderFolderSelect();
+    $("linkMoveHint").style.display = "none";
+    $("linkDeleteBtn").style.display = link ? "inline-block" : "none";
     $("linkFolderInput").value = link ? (link.folderId || data.folders[0]?.id) : (activeFolder !== ALL_ID ? activeFolder : data.folders[0]?.id);
     $("linkOverlay").classList.add("show");
     $("linkTitleInput").focus();
@@ -1096,6 +1315,15 @@
     openLinkModal(null);
   });
   $("linkCancel").addEventListener("click", closeLinkModal);
+  $("linkDeleteBtn").addEventListener("click", ()=>{
+    const id = editingLinkId;
+    const link = data.links.find(l => l.id === id);
+    if(!link || !confirm("Delete the link \"" + (link.title || link.url) + "\"?")) return;
+    data.links = data.links.filter(l => l.id !== id);
+    delete revealedCreds[id]; delete shownPasswords[id]; delete shownNotes[id];
+    closeLinkModal();
+    scheduleSave(); render();
+  });
   $("linkOverlay").addEventListener("click", (e)=>{ if(e.target.id==="linkOverlay") closeLinkModal(); });
   $("btnRemoveCred").addEventListener("click", ()=>{
     removeCredFlag = true;
@@ -1111,7 +1339,9 @@
     if(!/^https?:\/\//i.test(url)) url = "https://" + url;
     const tags = $("linkTagsInput").value.split(",").map(t=>t.trim()).filter(Boolean);
     const note = $("linkNoteInput").value.trim();
-    const folderId = $("linkFolderInput").value;
+    const target = chosenProfile();
+    if(target._pending && target !== data){ alert("The file of " + target.name + " isn't reconnected yet: open that profile once first."); return; }
+    let folderId = $("linkFolderInput").value;
     const userVal = $("linkUserInput").value;
     const passVal = $("linkPassInput").value;
 
@@ -1128,12 +1358,22 @@
       if(editingLinkId) revealedCreds[editingLinkId] = { user: userVal, pass: passVal };
     }
 
+    if(!folderId){ // the chosen profile has no folder yet
+      const f = { id: uid(), name: "General" };
+      target.folders.push(f);
+      folderId = f.id;
+    }
     if(editingLinkId){
       existing.title = title || url; existing.url = url; existing.tags = tags; existing.note = note; existing.folderId = folderId; existing.cred = cred;
+      if(target !== data){ // move to the other profile
+        data.links = data.links.filter(l => l !== existing);
+        target.links.push(existing);
+      }
     }else{
-      data.links.push({ id: uid(), title: title || url, url, tags, note, folderId, cred, createdAt: Date.now() });
+      target.links.push({ id: uid(), title: title || url, url, tags, note, folderId, cred, createdAt: Date.now() });
     }
     closeLinkModal();
+    if(target !== data) dirty.add(target.id); // the other profile's file is written too
     scheduleSave();
     render();
   });
@@ -1158,7 +1398,14 @@
   $("btnImport").addEventListener("click", importFile);
   $("btnExport").addEventListener("click", exportFile);
   $("btnSave").addEventListener("click", saveFile);
-  $("search").addEventListener("input", renderLinks);
+  $("search").addEventListener("input", ()=>{ renderFolders(); renderLinks(); });
+
+  $("search").addEventListener("keydown", (e)=>{
+    if(e.key !== "Enter" || searchScope !== "folders") return;
+    const fq = $("search").value.trim().toLowerCase();
+    const f = fq && data.folders.find(x => x.name.toLowerCase().includes(fq));
+    if(f){ activeFolder = f.id; render(); }
+  });
 
   $("importInput").addEventListener("change", async (e)=>{
     const file = e.target.files[0];
@@ -1183,6 +1430,10 @@
   // Init
   setVault(newVault());
   render();
-  restoreProfiles();
+  restoreProfiles().finally(()=>{
+    restored = true;
+    scheduleHostSync();
+    takeCapture();
+  });
 
 })();
