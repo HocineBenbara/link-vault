@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Vault",
-  "version": "1.0.3",
-  "description": "Organize bookmarks, save encrypted login credentials, and fill sign-in forms on request.",
+  "version": "1.2.1",
+  "description": "Organize bookmarks, save encrypted login credentials, fill sign-in forms on request, and offer to save new sign-ins.",
   "action": {
     "default_title": "Open Vault",
     "default_icon": {
@@ -21,9 +21,23 @@
   },
   "permissions": [
     "scripting",
-    "activeTab"
+    "activeTab",
+    "storage"
   ],
   "host_permissions": [
     "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
   ]
 }
